@@ -1,0 +1,52 @@
+name: Build and Package
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  release:
+    types: [ created ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Compile BlueStandby
+      shell: powershell
+      run: |
+        $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+        if (-not (Test-Path $csc)) {
+            $csc = (Get-Command 'csc.exe').Source
+        }
+        Write-Host "Compiling with $csc..."
+        & $csc /nologo /target:winexe /optimize+ /out:BlueStandby.exe BlueStandby.cs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Write-Host "Build succeeded: BlueStandby.exe"
+
+    - name: Verify Binary
+      shell: powershell
+      run: |
+        if (-not (Test-Path BlueStandby.exe)) {
+            throw "Executable was not generated!"
+        }
+        $file = Get-Item BlueStandby.exe
+        Write-Host "Generated binary size: $($file.Length) bytes"
+
+    - name: Create Release Package
+      shell: powershell
+      run: |
+        $distDir = "dist"
+        New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+        Copy-Item -Path BlueStandby.exe, BlueStandby.cs, BlueStandby.ps1, install.ps1, install.cmd, uninstall.ps1, uninstall.cmd, README.md, LICENSE -Destination $distDir -Force
+        Compress-Archive -Path "$distDir\*" -DestinationPath "BlueStandby-release.zip" -Force
+
+    - name: Upload Build Artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: BlueStandby-release
+        path: BlueStandby-release.zip

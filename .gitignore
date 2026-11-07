@@ -1,0 +1,24 @@
+# Compiled binaries
+*.exe
+*.dll
+*.pdb
+*.obj
+
+# Runtime logs
+*.log
+
+# Build & Project outputs
+bin/
+obj/
+
+# Visual Studio & VS Code
+.vs/
+.vscode/
+*.user
+*.suo
+
+# OS and Temp files
+Thumbs.db
+Desktop.ini
+*.tmp
+*.bak
