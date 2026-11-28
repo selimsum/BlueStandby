@@ -20,7 +20,7 @@ On Windows laptops (especially with **Modern Standby / Connected Standby / S0ix*
 
 ## How It Works
 
-* **Instant Event Detection**: Creates a hidden Win32 message-only window and listens directly to `WM_POWERBROADCAST` notifications (`GUID_LIDSWITCH_STATE_CHANGE`, `PBT_APMSUSPEND`, `PBT_APMRESUMEAUTOMATIC`, `PBT_APMRESUMESUSPEND`).
+* **Instant Event Detection**: Creates a hidden Win32 top-level window and listens directly to `WM_POWERBROADCAST` notifications (`GUID_LIDSWITCH_STATE_CHANGE`, `GUID_CONSOLE_DISPLAY_STATE`, `PBT_APMSUSPEND`, `PBT_APMRESUMEAUTOMATIC`, `PBT_APMRESUMESUSPEND`).
 * **Power Execution Lock**: Uses the native Windows Power Request API (`PowerCreateRequest` / `PowerSetRequest` with `PowerRequestExecutionRequired`) during the sleep transition so Windows will not suspend user-mode threads until the Bluetooth radio is fully powered off.
 * **Zero Cold-Start Penalty**: Pre-caches the WinRT `Windows.Devices.Radios.Radio` instance and reflection metadata in memory at startup. When the lid closes, the radio is turned off in milliseconds.
 * **Smart State Preservation**: Remembers whether Bluetooth was **ON** before sleeping. If Bluetooth was already off, it stays off when you wake the laptop.
@@ -34,7 +34,7 @@ On Windows laptops (especially with **Modern Standby / Connected Standby / S0ix*
 ## Quick Start
 
 ### 1-Click Install
-1. [Download](https://github.com) or clone this repository.
+1. [Download the latest release](https://github.com/selimsum/BlueStandby/releases) or clone this repository.
 2. Double-click **`install.cmd`** (or run `powershell -ExecutionPolicy Bypass -File .\install.ps1`).
 
 That's it! BlueStandby is compiled, installed to `%LOCALAPPDATA%\BlueStandby`, registered in your user startup (`HKCU\...\Run`), and started in the background. No Administrator / UAC prompt required.
@@ -63,6 +63,11 @@ You can customize the daemon during installation using PowerShell:
 
 # Custom installation directory
 .\install.ps1 -InstallDir "C:\Tools\BlueStandby"
+
+# Custom log file path, disable logging, or install without starting immediately
+.\install.ps1 -LogPath "C:\Logs\bluestandby.log"
+.\install.ps1 -NoLog
+.\install.ps1 -NoStart
 ```
 
 ### Uninstallation
@@ -79,7 +84,7 @@ This stops the background daemon, removes the autostart entry from your Windows 
 
 ## Management CLI (`BlueStandby.ps1`)
 
-An interactive management script is included for everyday control:
+An interactive management script is included for everyday control (note: the `On` and `Off` commands require Windows PowerShell 5.1 / `powershell.exe`):
 
 ```powershell
 # Open interactive menu
@@ -101,7 +106,7 @@ An interactive management script is included for everyday control:
 
 | Flag | Description |
 | :--- | :--- |
-| `--clamshell` | Do not turn off Bluetooth on lid close if external monitors are connected (`SM_CMONITORS > 1`). |
+| `--clamshell` | Do not turn off Bluetooth on lid close if active external monitors are detected (`QueryDisplayConfig`). |
 | `--sleep-only` | Only trigger on system sleep/suspend events; ignore lid switch events completely. |
 | `--no-restore` | Turn Bluetooth off on sleep, but do not restore it on wake. |
 | `--wake-delay <ms>` | Wait specified milliseconds after wake before turning Bluetooth back on (default: `0`). |

@@ -28,6 +28,25 @@ $ErrorActionPreference = 'Stop'
 $RunKeyPath    = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $RunValueNames = @('BlueStandby', 'BluetoothLidWatcher', 'BluetoothWatcher')
 
+if (-not $PSBoundParameters.ContainsKey('InstallDir')) {
+    $runEntry = Get-ItemProperty -Path $RunKeyPath -Name 'BlueStandby' -ErrorAction SilentlyContinue
+    if ($runEntry -and $runEntry.BlueStandby) {
+        $cmdLine = $runEntry.BlueStandby.Trim()
+        $exePath = $null
+        if ($cmdLine -match '^"([^"]+)"') {
+            $exePath = $matches[1]
+        } elseif ($cmdLine -match '^(\S+)') {
+            $exePath = $matches[1]
+        }
+        if ($exePath) {
+            $detectedDir = Split-Path -Parent $exePath
+            if ($detectedDir -and (Test-Path $detectedDir)) {
+                $InstallDir = $detectedDir
+            }
+        }
+    }
+}
+
 if (-not $Quiet) {
     Write-Host ''
     Write-Host '=====================================================' -ForegroundColor Cyan
@@ -62,43 +81,67 @@ if (-not $removedEntry -and (-not $Quiet)) {
     Write-Host "No startup entry found in $RunKeyPath." -ForegroundColor Gray
 }
 
-# 3. Clean up installation directory
+# 3. Clean up installation directory (only known BlueStandby files; never wipe unrelated files)
 if (Test-Path $InstallDir) {
     $currentScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
-    $isSelfInInstallDir = ($currentScriptDir.TrimEnd('\') -eq $InstallDir.TrimEnd('\'))
+    $normScriptDir    = [System.IO.Path]::GetFullPath($currentScriptDir).TrimEnd('\')
+    $normInstallDir   = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+    $isSelfInInstallDir = ($normScriptDir -ieq $normInstallDir)
 
     $filesToRemove = @('BlueStandby.exe', 'BlueStandby.ps1', 'uninstall.cmd')
     if (-not $KeepLogs) {
         $filesToRemove += 'bluestandby.log'
     }
+    if (-not $isSelfInInstallDir) {
+        $filesToRemove += 'uninstall.ps1'
+    }
 
     foreach ($file in $filesToRemove) {
-        $filePath = Join-Path $InstallDir $file
-        if (Test-Path $filePath) {
-            Remove-Item -Path $filePath -Force -ErrorAction SilentlyContinue
+        $filePath = Join-Path $normInstallDir $file
+        if (Test-Path -LiteralPath $filePath) {
+            Remove-Item -LiteralPath $filePath -Force -ErrorAction SilentlyContinue
         }
     }
 
     if ($isSelfInInstallDir) {
-        # Script is running inside the directory being removed; schedule final self-cleanup via background cmd
-        if (-not $KeepLogs) {
-            Start-Process -WindowStyle Hidden -FilePath 'cmd.exe' -ArgumentList "/c timeout /t 1 /nobreak >nul & rd /s /q `"$InstallDir`""
-        }
+        # Script is running inside the install directory; remove uninstall.ps1 and empty folder after exit
+        $escapedDir  = $normInstallDir -replace "'", "''"
+        $escapedSelf = (Join-Path $normInstallDir 'uninstall.ps1') -replace "'", "''"
+        $cleanupCode = @"
+Start-Sleep -Seconds 1
+Remove-Item -LiteralPath '$escapedSelf' -Force -ErrorAction SilentlyContinue
+if ((Test-Path -LiteralPath '$escapedDir') -and ((Get-ChildItem -LiteralPath '$escapedDir' -Force | Measure-Object).Count -eq 0)) {
+    Remove-Item -LiteralPath '$escapedDir' -Force -ErrorAction SilentlyContinue
+}
+"@
+        $encodedCmd = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($cleanupCode))
+        Start-Process -WindowStyle Hidden -FilePath 'powershell.exe' -ArgumentList "-NoProfile -EncodedCommand $encodedCmd"
     } else {
-        if (-not $KeepLogs) {
-            Remove-Item -Path $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
+        $remaining = @(Get-ChildItem -LiteralPath $normInstallDir -Force -ErrorAction SilentlyContinue)
+        if ($remaining.Count -eq 0) {
+            Remove-Item -LiteralPath $normInstallDir -Force -ErrorAction SilentlyContinue
+        } elseif (-not $Quiet) {
+            Write-Host "Note: $normInstallDir contains other files and was left intact." -ForegroundColor Gray
         }
     }
 
     if (-not $Quiet) {
-        Write-Host "Cleaned up files in $InstallDir." -ForegroundColor Green
+        Write-Host "Cleaned up BlueStandby files in $normInstallDir." -ForegroundColor Green
     }
 }
 
-# Clean up legacy install dir if present
+# Clean up legacy install dir if present (only known files, remove directory only if empty)
 $legacyDir = Join-Path $env:LOCALAPPDATA 'BluetoothWatcher'
-if (Test-Path $legacyDir) {
-    Remove-Item -Path $legacyDir -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $legacyDir) {
+    foreach ($legacyFile in @('BluetoothWatcher.exe', 'BluetoothWatcher.ps1', 'BluetoothWatcher.log', 'uninstall.ps1', 'uninstall.cmd')) {
+        $lp = Join-Path $legacyDir $legacyFile
+        if (Test-Path -LiteralPath $lp) {
+            Remove-Item -LiteralPath $lp -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ((Get-ChildItem -LiteralPath $legacyDir -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0) {
+        Remove-Item -LiteralPath $legacyDir -Force -ErrorAction SilentlyContinue
+    }
 }
 
 if (-not $Quiet) {

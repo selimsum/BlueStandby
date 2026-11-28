@@ -23,14 +23,14 @@
 .PARAMETER WakeDelay
     Milliseconds to wait before restoring Bluetooth after wake (default: 0).
 
+.PARAMETER LogPath
+    Custom file path for bluestandby.log.
+
 .PARAMETER NoLog
     Disables writing to bluestandby.log.
 
 .PARAMETER NoStart
     Do not start the background daemon immediately after installation.
-
-.PARAMETER Force
-    Overwrite existing installation without prompting.
 #>
 [CmdletBinding()]
 param(
@@ -38,11 +38,17 @@ param(
     [switch]$Clamshell,
     [switch]$SleepOnly,
     [switch]$NoRestore,
+    [ValidateRange(0, 600000)]
     [int]$WakeDelay = 0,
+    [string]$LogPath = '',
     [switch]$NoLog,
-    [switch]$NoStart,
-    [switch]$Force
+    [switch]$NoStart
 )
+
+function Get-NormalizedPath {
+    param([string]$Path)
+    return [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+}
 
 $ErrorActionPreference = 'Stop'
 
@@ -111,8 +117,10 @@ if (Test-Path $SourceFile) {
     if (-not $csc) {
         $prebuilt = Join-Path $ScriptDir 'BlueStandby.exe'
         if (Test-Path $prebuilt) {
-            Write-Host "csc.exe not found. Copying pre-built executable..." -ForegroundColor Yellow
-            Copy-Item -Path $prebuilt -Destination $TargetExe -Force
+            if ((Get-NormalizedPath $prebuilt) -ne (Get-NormalizedPath $TargetExe)) {
+                Write-Host "csc.exe not found. Copying pre-built executable..." -ForegroundColor Yellow
+                Copy-Item -Path $prebuilt -Destination $TargetExe -Force
+            }
         } else {
             throw "Neither csc.exe nor a pre-built BlueStandby.exe could be found."
         }
@@ -126,7 +134,9 @@ if (Test-Path $SourceFile) {
 } else {
     $prebuilt = Join-Path $ScriptDir 'BlueStandby.exe'
     if (Test-Path $prebuilt) {
-        Copy-Item -Path $prebuilt -Destination $TargetExe -Force
+        if ((Get-NormalizedPath $prebuilt) -ne (Get-NormalizedPath $TargetExe)) {
+            Copy-Item -Path $prebuilt -Destination $TargetExe -Force
+        }
     } else {
         throw "Could not locate BlueStandby.cs or BlueStandby.exe to install."
     }
@@ -138,8 +148,9 @@ Write-Host "Installed executable: $TargetExe" -ForegroundColor Green
 $helpers = @('BlueStandby.ps1', 'uninstall.ps1', 'uninstall.cmd')
 foreach ($helper in $helpers) {
     $src = Join-Path $ScriptDir $helper
-    if (Test-Path $src) {
-        Copy-Item -Path $src -Destination (Join-Path $InstallDir $helper) -Force
+    $dst = Join-Path $InstallDir $helper
+    if ((Test-Path $src) -and ((Get-NormalizedPath $src) -ne (Get-NormalizedPath $dst))) {
+        Copy-Item -Path $src -Destination $dst -Force
     }
 }
 
@@ -149,6 +160,7 @@ if ($Clamshell)  { $argList += '--clamshell' }
 if ($SleepOnly)  { $argList += '--sleep-only' }
 if ($NoRestore)  { $argList += '--no-restore' }
 if ($WakeDelay -gt 0) { $argList += "--wake-delay $WakeDelay" }
+if (-not [string]::IsNullOrWhiteSpace($LogPath)) { $argList += "--log-path `"$LogPath`"" }
 if ($NoLog)      { $argList += '--no-log' }
 
 $runCmd = "`"$TargetExe`""
@@ -157,6 +169,9 @@ if ($argList.Count -gt 0) {
 }
 
 # 7. Register in HKCU Run (starts silently with user logon, no UAC prompt)
+if (-not (Test-Path $RunKeyPath)) {
+    New-Item -Path $RunKeyPath -Force | Out-Null
+}
 Set-ItemProperty -Path $RunKeyPath -Name $RunValueName -Value $runCmd
 Write-Host "Autostart registered in HKCU Run: $runCmd" -ForegroundColor Green
 
@@ -189,7 +204,8 @@ if (-not $NoStart) {
 
     $startedProc = Get-Process -Name 'BlueStandby' -ErrorAction SilentlyContinue
     if ($startedProc) {
-        Write-Host "BlueStandby is running! (PID: $($startedProc.Id -join ', '), Memory: $([math]::Round($startedProc.WorkingSet64 / 1MB, 2)) MB)" -ForegroundColor Green
+        $totalRamMb = [math]::Round((($startedProc | Measure-Object -Property WorkingSet64 -Sum).Sum / 1MB), 2)
+        Write-Host "BlueStandby is running! (PID: $($startedProc.Id -join ', '), Memory: $totalRamMb MB)" -ForegroundColor Green
     } else {
         Write-Host "Warning: Process did not stay active. Check logs in $InstallDir." -ForegroundColor Yellow
     }
@@ -200,7 +216,8 @@ Write-Host 'Installation completed successfully!' -ForegroundColor Cyan
 Write-Host "  Install Directory : $InstallDir"
 Write-Host "  Autostart Entry   : $RunKeyPath\$RunValueName"
 if (-not $NoLog) {
-    Write-Host "  Log File          : $(Join-Path $InstallDir 'bluestandby.log')"
+    $effectiveLog = if (-not [string]::IsNullOrWhiteSpace($LogPath)) { $LogPath } else { Join-Path $InstallDir 'bluestandby.log' }
+    Write-Host "  Log File          : $effectiveLog"
 }
 Write-Host "  To Uninstall      : Run uninstall.cmd or .\uninstall.ps1"
 Write-Host ''

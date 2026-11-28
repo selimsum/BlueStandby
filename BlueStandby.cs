@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Reflection;
 using System.Collections;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using System.Runtime.InteropServices;
@@ -15,6 +16,12 @@ namespace BlueStandby
 
         [DllImport("User32.dll", SetLastError = true)]
         public static extern bool UnregisterPowerSettingNotification(IntPtr handle);
+
+        [DllImport("User32.dll", SetLastError = true)]
+        public static extern IntPtr RegisterSuspendResumeNotification(IntPtr hRecipient, int Flags);
+
+        [DllImport("User32.dll", SetLastError = true)]
+        public static extern bool UnregisterSuspendResumeNotification(IntPtr handle);
 
         [DllImport("User32.dll", SetLastError = true)]
         public static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
@@ -43,6 +50,21 @@ namespace BlueStandby
         [DllImport("User32.dll")]
         public static extern int GetSystemMetrics(int nIndex);
 
+        [DllImport("User32.dll")]
+        public static extern void PostQuitMessage(int nExitCode);
+
+        [DllImport("User32.dll")]
+        public static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
+
+        [DllImport("User32.dll")]
+        public static extern int QueryDisplayConfig(
+            uint flags,
+            ref uint numPathArrayElements,
+            [Out] DISPLAYCONFIG_PATH_INFO[] pathArray,
+            ref uint numModeInfoArrayElements,
+            [Out] DISPLAYCONFIG_MODE_INFO[] modeInfoArray,
+            IntPtr currentTopologyId);
+
         [DllImport("Kernel32.dll", CharSet = CharSet.Auto)]
         public static extern IntPtr GetModuleHandle(string lpModuleName);
 
@@ -62,19 +84,13 @@ namespace BlueStandby
         [DllImport("Kernel32.dll", SetLastError = true)]
         public static extern bool CloseHandle(IntPtr hObject);
 
-        [DllImport("Kernel32.dll", SetLastError = true)]
-        public static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
+        [DllImport("Kernel32.dll")]
+        public static extern uint GetFileType(IntPtr hFile);
 
-        public static void TrimWorkingSet()
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+        private static bool IsValidHandle(IntPtr h)
         {
-            try
-            {
-                GC.Collect();
-                GC.WaitForPendingFinalizers();
-                GC.Collect();
-                SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, (IntPtr)(-1), (IntPtr)(-1));
-            }
-            catch { }
+            return h != IntPtr.Zero && h != INVALID_HANDLE_VALUE;
         }
 
         public const uint POWER_REQUEST_CONTEXT_VERSION = 0;
@@ -82,7 +98,19 @@ namespace BlueStandby
         public const int PowerRequestSystemRequired = 1;
         public const int PowerRequestExecutionRequired = 3;
         public const int SM_CMONITORS = 80;
+        public const int DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000;
         private const int ATTACH_PARENT_PROCESS = -1;
+        public const uint FILE_TYPE_DISK = 1;
+        public const uint FILE_TYPE_PIPE = 3;
+        public const uint QDC_ONLY_ACTIVE_PATHS = 0x00000002;
+        public const int ERROR_SUCCESS = 0;
+        public const int ERROR_INSUFFICIENT_BUFFER = 122;
+        public const uint DISPLAYCONFIG_PATH_ACTIVE = 0x00000001;
+        public const uint DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS = 6;
+        public const uint DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED = 11;
+        public const uint DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED = 13;
+        public const uint DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL = 17;
+        public const uint DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL = 0x80000000;
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         public struct REASON_CONTEXT
@@ -125,6 +153,64 @@ namespace BlueStandby
             public POINT pt;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct LUID
+        {
+            public uint LowPart;
+            public int HighPart;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct DISPLAYCONFIG_RATIONAL
+        {
+            public uint Numerator;
+            public uint Denominator;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct DISPLAYCONFIG_PATH_SOURCE_INFO
+        {
+            public LUID adapterId;
+            public uint id;
+            public uint modeInfoIdx;
+            public uint statusFlags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct DISPLAYCONFIG_PATH_TARGET_INFO
+        {
+            public LUID adapterId;
+            public uint id;
+            public uint modeInfoIdx;
+            public uint outputTechnology;
+            public uint rotation;
+            public uint scaling;
+            public DISPLAYCONFIG_RATIONAL refreshRate;
+            public uint scanLineOrdering;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool targetAvailable;
+            public uint statusFlags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct DISPLAYCONFIG_PATH_INFO
+        {
+            public DISPLAYCONFIG_PATH_SOURCE_INFO sourceInfo;
+            public DISPLAYCONFIG_PATH_TARGET_INFO targetInfo;
+            public uint flags;
+        }
+
+        [StructLayout(LayoutKind.Explicit, Size = 64)]
+        public struct DISPLAYCONFIG_MODE_INFO
+        {
+            [FieldOffset(0)]
+            public uint infoType;
+            [FieldOffset(4)]
+            public uint id;
+            [FieldOffset(8)]
+            public LUID adapterId;
+        }
+
         [StructLayout(LayoutKind.Sequential, Pack = 4)]
         public struct POWERBROADCAST_SETTING
         {
@@ -133,14 +219,74 @@ namespace BlueStandby
             public byte Data;
         }
 
-        // Official Windows GUID from winnt.h
+        // Official Windows GUIDs from winnt.h
         public static Guid GUID_LIDSWITCH_STATE_CHANGE = new Guid("BA3E0F4D-B817-4094-A2D1-D56379E6A0F3");
+        public static Guid GUID_CONSOLE_DISPLAY_STATE = new Guid("6FE69556-704A-47A0-8F24-C28D936FDA47");
 
+        public const uint WM_DESTROY            = 0x0002;
         public const int WM_POWERBROADCAST      = 0x0218;
         public const int PBT_POWERSETTINGCHANGE = 0x8013;
         public const int PBT_APMSUSPEND         = 0x0004;
         public const int PBT_APMRESUMESUSPEND   = 0x0007;
         public const int PBT_APMRESUMEAUTOMATIC = 0x0012;
+
+        private static bool IsInternalOrVirtualOutput(uint outputTechnology)
+        {
+            return outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+                || outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+                || outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED
+                || outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+                || outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL;
+        }
+
+        public static bool HasExternalMonitor()
+        {
+            try
+            {
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    uint pathCount, modeCount;
+                    int err = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out pathCount, out modeCount);
+                    if (err != ERROR_SUCCESS)
+                    {
+                        break;
+                    }
+
+                    if (pathCount == 0)
+                    {
+                        return false;
+                    }
+
+                    DISPLAYCONFIG_PATH_INFO[] paths = new DISPLAYCONFIG_PATH_INFO[pathCount];
+                    DISPLAYCONFIG_MODE_INFO[] modes = new DISPLAYCONFIG_MODE_INFO[modeCount];
+                    err = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref pathCount, paths, ref modeCount, modes, IntPtr.Zero);
+                    if (err == ERROR_INSUFFICIENT_BUFFER)
+                    {
+                        continue;
+                    }
+                    if (err != ERROR_SUCCESS)
+                    {
+                        break;
+                    }
+
+                    for (int i = 0; i < pathCount && i < paths.Length; i++)
+                    {
+                        if ((paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) != 0 && paths[i].targetInfo.targetAvailable)
+                        {
+                            if (!IsInternalOrVirtualOutput(paths[i].targetInfo.outputTechnology))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+
+                    return false;
+                }
+            }
+            catch { }
+
+            return GetSystemMetrics(SM_CMONITORS) > 1;
+        }
 
         // Configuration options (set via command-line flags)
         public static bool OptSleepOnly = false;
@@ -154,7 +300,7 @@ namespace BlueStandby
         private const long TargetTrimBytes = 50 * 1024; // Trim down to ~50 KB when limit is exceeded
         private static readonly object logLock = new object();
 
-        private static void TrimLogFile(FileInfo fi)
+        private static void TrimLogFile()
         {
             try
             {
@@ -200,10 +346,16 @@ namespace BlueStandby
             {
                 try
                 {
+                    string logDir = Path.GetDirectoryName(LogPath);
+                    if (!string.IsNullOrEmpty(logDir) && !Directory.Exists(logDir))
+                    {
+                        Directory.CreateDirectory(logDir);
+                    }
+
                     FileInfo fi = new FileInfo(LogPath);
                     if (fi.Exists && fi.Length > MaxLogBytes)
                     {
-                        TrimLogFile(fi);
+                        TrimLogFile();
                     }
 
                     string line = string.Format("[{0:yyyy-MM-dd HH:mm:ss.fff}] {1}{2}", DateTime.Now, message, Environment.NewLine);
@@ -225,12 +377,35 @@ namespace BlueStandby
         private static MethodInfo asTaskSetState;
         private static PropertyInfo kindProperty;
         private static PropertyInfo stateProperty;
+        private static PropertyInfo nameProperty;
         private static MethodInfo setStateMethod;
         private static object radioStateOn;
         private static object radioStateOff;
-        private static object cachedBtRadio;
+        private static List<object> cachedBtRadios = new List<object>();
         private static bool isInitialized = false;
         private static IntPtr powerRequestHandle = IntPtr.Zero;
+
+        private static string GetRootErrorMessage(Exception ex)
+        {
+            if (ex == null) return string.Empty;
+
+            while (ex is TargetInvocationException && ex.InnerException != null)
+            {
+                ex = ex.InnerException;
+            }
+
+            AggregateException agg = ex as AggregateException;
+            if (agg != null)
+            {
+                AggregateException flat = agg.Flatten();
+                if (flat.InnerExceptions.Count > 0)
+                {
+                    return flat.InnerExceptions[0].Message;
+                }
+            }
+
+            return ex.InnerException != null ? ex.InnerException.Message : ex.Message;
+        }
 
         private static void InitWinRT()
         {
@@ -242,16 +417,30 @@ namespace BlueStandby
 
             foreach (MethodInfo m in extType.GetMethods())
             {
-                if (m.Name == "AsTask" && m.IsGenericMethodDefinition && m.GetParameters().Length == 1)
+                if (m.Name == "AsTask"
+                    && m.IsGenericMethodDefinition
+                    && m.GetGenericArguments().Length == 1
+                    && m.GetParameters().Length == 1
+                    && m.GetParameters()[0].ParameterType.Name == "IAsyncOperation`1")
                 {
                     asTaskGeneric = m;
                     break;
                 }
             }
 
+            if (asTaskGeneric == null)
+            {
+                throw new InvalidOperationException("Failed to locate AsTask<T>(IAsyncOperation<T>) method on WindowsRuntimeSystemExtensions.");
+            }
+
             radioType = Type.GetType("Windows.Devices.Radios.Radio, Windows, ContentType=WindowsRuntime");
             radioStateType = Type.GetType("Windows.Devices.Radios.RadioState, Windows, ContentType=WindowsRuntime");
             radioAccessStatusType = Type.GetType("Windows.Devices.Radios.RadioAccessStatus, Windows, ContentType=WindowsRuntime");
+
+            if (radioType == null || radioStateType == null || radioAccessStatusType == null)
+            {
+                throw new InvalidOperationException("Failed to resolve WinRT Windows.Devices.Radios types.");
+            }
 
             reqAccessMethod = radioType.GetMethod("RequestAccessAsync", Type.EmptyTypes);
             getRadiosMethod = radioType.GetMethod("GetRadiosAsync", Type.EmptyTypes);
@@ -273,9 +462,22 @@ namespace BlueStandby
                     Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING,
                     SimpleReasonString = "BlueStandby disabling Bluetooth before standby"
                 };
-                powerRequestHandle = PowerCreateRequest(ref ctx);
+                IntPtr handle = PowerCreateRequest(ref ctx);
+                if (IsValidHandle(handle))
+                {
+                    powerRequestHandle = handle;
+                }
+                else
+                {
+                    powerRequestHandle = IntPtr.Zero;
+                    Log("Warning: PowerCreateRequest failed with error code: " + Marshal.GetLastWin32Error());
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                powerRequestHandle = IntPtr.Zero;
+                Log("Warning: PowerCreateRequest exception: " + ex.Message);
+            }
 
             isInitialized = true;
         }
@@ -299,36 +501,36 @@ namespace BlueStandby
             return true;
         }
 
-        private static object GetBluetoothRadio(bool forceRefresh)
+        private static List<object> GetBluetoothRadios(bool forceRefresh)
         {
             InitWinRT();
 
-            if (!forceRefresh && cachedBtRadio != null)
+            if (!forceRefresh && cachedBtRadios.Count > 0)
             {
-                return cachedBtRadio;
+                return cachedBtRadios;
             }
 
-            cachedBtRadio = null;
+            cachedBtRadios.Clear();
 
             object accessResult;
             object reqOp = reqAccessMethod.Invoke(null, null);
             if (!AwaitWinRT(reqOp, asTaskReqAccess, 2000, out accessResult))
             {
-                return null;
+                return cachedBtRadios;
             }
 
             // RadioAccessStatus.Allowed == 1
             if (Convert.ToInt32(accessResult) != 1)
             {
                 Log("Bluetooth radio access denied: " + accessResult);
-                return null;
+                return cachedBtRadios;
             }
 
             object radiosObj;
             object getOp = getRadiosMethod.Invoke(null, null);
             if (!AwaitWinRT(getOp, asTaskGetRadios, 2000, out radiosObj) || radiosObj == null)
             {
-                return null;
+                return cachedBtRadios;
             }
 
             IEnumerable radios = (IEnumerable)radiosObj;
@@ -339,18 +541,32 @@ namespace BlueStandby
                     Type rt = radio.GetType();
                     kindProperty = rt.GetProperty("Kind");
                     stateProperty = rt.GetProperty("State");
+                    nameProperty = rt.GetProperty("Name");
                     setStateMethod = rt.GetMethod("SetStateAsync", new Type[] { radioStateType });
                 }
 
                 object kind = kindProperty.GetValue(radio, null);
                 if (kind != null && kind.ToString() == "Bluetooth")
                 {
-                    cachedBtRadio = radio;
-                    return radio;
+                    cachedBtRadios.Add(radio);
                 }
             }
 
-            return null;
+            return cachedBtRadios;
+        }
+
+        private static string GetRadioName(object btRadio)
+        {
+            try
+            {
+                if (nameProperty != null && btRadio != null)
+                {
+                    object val = nameProperty.GetValue(btRadio, null);
+                    if (val != null) return val.ToString();
+                }
+            }
+            catch { }
+            return string.Empty;
         }
 
         private static int GetRadioStateRaw(object btRadio)
@@ -371,67 +587,95 @@ namespace BlueStandby
 
             // RadioAccessStatus.Allowed == 1
             bool allowed = Convert.ToInt32(result) == 1;
-            Log(string.Format("Bluetooth radio state set to {0} (Result: {1})", enable ? "ON" : "OFF", result));
+            string radioName = GetRadioName(btRadio);
+            if (!string.IsNullOrEmpty(radioName))
+            {
+                Log(string.Format("Bluetooth radio '{0}' state set to {1} (Result: {2})", radioName, enable ? "ON" : "OFF", result));
+            }
+            else
+            {
+                Log(string.Format("Bluetooth radio state set to {0} (Result: {1})", enable ? "ON" : "OFF", result));
+            }
             return allowed;
         }
 
-        public static bool SetBluetoothState(bool enable, bool forceRefreshRadio)
+        private static bool EnableRadiosForRestore(List<string> targetNames, bool restoreAll, bool forceRefreshRadio)
         {
-            lock (radioLock)
+            try
             {
-                try
+                List<object> radios = GetBluetoothRadios(forceRefreshRadio);
+                if (radios.Count == 0)
                 {
-                    object btRadio = GetBluetoothRadio(forceRefreshRadio);
-                    if (btRadio == null)
-                    {
-                        Log("SetBluetoothState: Bluetooth radio not found.");
-                        return false;
-                    }
+                    Log("Restore: Bluetooth radio not found.");
+                    return false;
+                }
 
-                    if (SetRadioStateCore(btRadio, enable))
-                    {
-                        return true;
-                    }
+                bool anyAttempted = false;
+                bool allSucceeded = true;
 
-                    // If cached radio reference became stale, refresh and retry once
-                    if (!forceRefreshRadio)
+                foreach (object radio in radios)
+                {
+                    string name = GetRadioName(radio);
+                    if (!restoreAll && targetNames != null && targetNames.Count > 0)
                     {
-                        btRadio = GetBluetoothRadio(true);
-                        if (btRadio != null)
+                        if (!targetNames.Contains(name))
                         {
-                            return SetRadioStateCore(btRadio, enable);
+                            continue;
                         }
                     }
-                }
-                catch (Exception ex)
-                {
-                    string msg = ex.InnerException != null ? ex.InnerException.Message : ex.Message;
-                    Log("SetBluetoothState error: " + msg);
 
-                    if (!forceRefreshRadio)
+                    anyAttempted = true;
+                    bool ok = false;
+                    try
                     {
+                        ok = SetRadioStateCore(radio, true);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("Restore error: " + GetRootErrorMessage(ex));
+                        ok = false;
+                    }
+
+                    if (!ok)
+                    {
+                        allSucceeded = false;
+                    }
+                }
+
+                // Fallback: if radio name changed across wake, enable all Bluetooth radios
+                if (!anyAttempted && radios.Count > 0)
+                {
+                    allSucceeded = true;
+                    foreach (object radio in radios)
+                    {
+                        anyAttempted = true;
                         try
                         {
-                            object btRadio = GetBluetoothRadio(true);
-                            if (btRadio != null)
+                            if (!SetRadioStateCore(radio, true))
                             {
-                                return SetRadioStateCore(btRadio, enable);
+                                allSucceeded = false;
                             }
                         }
-                        catch (Exception retryEx)
+                        catch (Exception ex)
                         {
-                            string retryMsg = retryEx.InnerException != null ? retryEx.InnerException.Message : retryEx.Message;
-                            Log("SetBluetoothState retry error: " + retryMsg);
+                            Log("Restore fallback error: " + GetRootErrorMessage(ex));
+                            allSucceeded = false;
                         }
                     }
                 }
+
+                return anyAttempted && allSucceeded;
+            }
+            catch (Exception ex)
+            {
+                Log("EnableRadiosForRestore error: " + GetRootErrorMessage(ex));
                 return false;
             }
         }
 
         private static void AcquirePowerHold()
         {
-            if (powerRequestHandle != IntPtr.Zero)
+            if (IsValidHandle(powerRequestHandle))
             {
                 try
                 {
@@ -444,7 +688,7 @@ namespace BlueStandby
 
         private static void ReleasePowerHold()
         {
-            if (powerRequestHandle != IntPtr.Zero)
+            if (IsValidHandle(powerRequestHandle))
             {
                 try
                 {
@@ -456,75 +700,257 @@ namespace BlueStandby
         }
 
         // Rule: Only re-enable Bluetooth on wake if it was ON before sleep
+        private static readonly object stateLock = new object();
         private static bool wasBluetoothOnBeforeSleep = false;
         private static bool isCurrentlySleeping = false;
+        private static bool pendingWakeRestore = false;
+        private static int wakeGeneration = 0;
+        private static List<string> radiosToRestore = new List<string>();
+        private static bool restoreAllRadiosFallback = false;
         // -1 = Unknown, 0 = Lid Closed, 1 = Lid Open
         private static int currentLidState = -1;
         private static bool initialLidNotificationReceived = false;
+        // -1 = Unknown, 0 = Off, 1 = On, 2 = Dimmed
+        private static int currentDisplayState = -1;
+        private static bool initialDisplayNotificationReceived = false;
+
+        private static bool IsWakeCanceled(int generation)
+        {
+            lock (stateLock)
+            {
+                return generation != wakeGeneration;
+            }
+        }
+
+        private static bool SleepWithCancellation(int totalMs, int generation)
+        {
+            int remaining = totalMs;
+            while (remaining > 0)
+            {
+                if (IsWakeCanceled(generation)) return false;
+                int slice = remaining > 100 ? 100 : remaining;
+                Thread.Sleep(slice);
+                remaining -= slice;
+            }
+            return !IsWakeCanceled(generation);
+        }
 
         private static void HandleSleepTrigger(string triggerName)
         {
-            if (isCurrentlySleeping) return;
+            bool cancelingPendingWake = false;
+            lock (stateLock)
+            {
+                if (isCurrentlySleeping && !pendingWakeRestore) return;
+
+                if (pendingWakeRestore)
+                {
+                    cancelingPendingWake = true;
+                    wakeGeneration++;
+                    pendingWakeRestore = false;
+                    isCurrentlySleeping = true;
+                    Log(string.Format("[{0}] Sleep detected during pending wake restore; canceling pending restore and preserving ON state.", triggerName));
+                }
+            }
 
             AcquirePowerHold();
             try
             {
                 lock (radioLock)
                 {
-                    object btRadio = GetBluetoothRadio(false);
-                    int stateVal = -1;
-
-                    if (btRadio != null)
+                    List<object> btRadios = new List<object>();
+                    try
                     {
-                        try
+                        btRadios = GetBluetoothRadios(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log(string.Format("[{0}] Error querying radios: {1}", triggerName, GetRootErrorMessage(ex)));
+                    }
+
+                    bool needsRefresh = (btRadios.Count == 0);
+                    if (!needsRefresh)
+                    {
+                        foreach (object r in btRadios)
                         {
-                            stateVal = GetRadioStateRaw(btRadio);
-                        }
-                        catch
-                        {
-                            btRadio = GetBluetoothRadio(true);
-                            if (btRadio != null)
+                            try
                             {
-                                try { stateVal = GetRadioStateRaw(btRadio); } catch { }
+                                int st = GetRadioStateRaw(r);
+                                // RadioState.Unknown (0) or Disabled (3) may indicate a stale proxy
+                                if (st == 0 || st == 3)
+                                {
+                                    needsRefresh = true;
+                                    break;
+                                }
+                            }
+                            catch
+                            {
+                                needsRefresh = true;
+                                break;
                             }
                         }
                     }
 
-                    // RadioState.On == 1
-                    bool currentBt = (stateVal == 1);
+                    if (needsRefresh)
+                    {
+                        try
+                        {
+                            btRadios = GetBluetoothRadios(true);
+                        }
+                        catch (Exception ex)
+                        {
+                            Log(string.Format("[{0}] Error refreshing radios: {1}", triggerName, GetRootErrorMessage(ex)));
+                            btRadios = new List<object>();
+                        }
+                    }
+
+                    bool anyValidState = false;
+                    List<object> onRadios = new List<object>();
+
+                    foreach (object r in btRadios)
+                    {
+                        try
+                        {
+                            int st = GetRadioStateRaw(r);
+                            // RadioState: On = 1, Off = 2, Disabled = 3
+                            if (st == 1 || st == 2 || st == 3)
+                            {
+                                anyValidState = true;
+                            }
+                            if (st == 1)
+                            {
+                                onRadios.Add(r);
+                            }
+                        }
+                        catch { }
+                    }
+
+                    if (!anyValidState)
+                    {
+                        Log(string.Format("[{0}] Detected. Current Bluetooth state: UNKNOWN (unable to query radio).", triggerName));
+                        return;
+                    }
+
+                    bool currentBt = (onRadios.Count > 0);
                     Log(string.Format("[{0}] Detected. Current Bluetooth state: {1}", triggerName, currentBt ? "ON" : "OFF"));
 
                     if (currentBt)
                     {
-                        // Fast path: disable directly on the already-fetched radio instance
-                        bool success = false;
-                        try
+                        List<string> disabledNames = new List<string>();
+                        bool anyUnnamed = false;
+                        int disabledCount = 0;
+
+                        foreach (object r in onRadios)
                         {
-                            success = SetRadioStateCore(btRadio, false);
-                        }
-                        catch
-                        {
-                            success = SetBluetoothState(false, true);
+                            bool ok = false;
+                            string rName = GetRadioName(r);
+                            try
+                            {
+                                ok = SetRadioStateCore(r, false);
+                            }
+                            catch (Exception ex)
+                            {
+                                Log(string.Format("[{0}] Disable error: {1}", triggerName, GetRootErrorMessage(ex)));
+                                ok = false;
+                            }
+
+                            if (ok)
+                            {
+                                disabledCount++;
+                                if (string.IsNullOrEmpty(rName))
+                                {
+                                    anyUnnamed = true;
+                                }
+                                else if (!disabledNames.Contains(rName))
+                                {
+                                    disabledNames.Add(rName);
+                                }
+                            }
                         }
 
-                        if (success)
+                        // If any cached radio failed, refresh once and turn off any remaining ON radios
+                        if (disabledCount < onRadios.Count)
                         {
-                            wasBluetoothOnBeforeSleep = true;
+                            try
+                            {
+                                List<object> refreshed = GetBluetoothRadios(true);
+                                foreach (object r in refreshed)
+                                {
+                                    try
+                                    {
+                                        if (GetRadioStateRaw(r) == 1)
+                                        {
+                                            string rName = GetRadioName(r);
+                                            if (SetRadioStateCore(r, false))
+                                            {
+                                                disabledCount++;
+                                                if (string.IsNullOrEmpty(rName))
+                                                {
+                                                    anyUnnamed = true;
+                                                }
+                                                else if (!disabledNames.Contains(rName))
+                                                {
+                                                    disabledNames.Add(rName);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    catch { }
+                                }
+                            }
+                            catch { }
+                        }
+
+                        if (disabledCount > 0)
+                        {
+                            lock (stateLock)
+                            {
+                                if (!cancelingPendingWake)
+                                {
+                                    radiosToRestore.Clear();
+                                    restoreAllRadiosFallback = false;
+                                }
+                                wasBluetoothOnBeforeSleep = true;
+                                isCurrentlySleeping = true;
+                                if (anyUnnamed)
+                                {
+                                    restoreAllRadiosFallback = true;
+                                }
+                                foreach (string n in disabledNames)
+                                {
+                                    if (!radiosToRestore.Contains(n))
+                                    {
+                                        radiosToRestore.Add(n);
+                                    }
+                                }
+                            }
                             Log(string.Format("[{0}] Bluetooth turned OFF. (Will be restored on wake)", triggerName));
                         }
                         else
                         {
-                            wasBluetoothOnBeforeSleep = false;
+                            lock (stateLock)
+                            {
+                                if (!cancelingPendingWake)
+                                {
+                                    wasBluetoothOnBeforeSleep = false;
+                                }
+                            }
                             Log(string.Format("[{0}] Failed to turn off Bluetooth!", triggerName));
                         }
                     }
                     else
                     {
-                        wasBluetoothOnBeforeSleep = false;
+                        lock (stateLock)
+                        {
+                            if (!cancelingPendingWake)
+                            {
+                                wasBluetoothOnBeforeSleep = false;
+                                radiosToRestore.Clear();
+                                restoreAllRadiosFallback = false;
+                            }
+                            isCurrentlySleeping = true;
+                        }
                         Log(string.Format("[{0}] Bluetooth was already OFF, state unchanged.", triggerName));
                     }
-
-                    isCurrentlySleeping = true;
                 }
             }
             finally
@@ -533,38 +959,50 @@ namespace BlueStandby
             }
         }
 
-        private static void HandleWakeTrigger(string triggerName)
+        private static void ExecuteWakeRestore(string triggerName, int generation, List<string> targetNames, bool restoreAll)
         {
-            if (!isCurrentlySleeping) return;
-
-            Log(string.Format("[{0}] Detected. Bluetooth state before sleep: {1}", triggerName, wasBluetoothOnBeforeSleep ? "ON" : "OFF"));
-
-            if (OptNoRestore)
-            {
-                Log(string.Format("[{0}] Wake restoration disabled by --no-restore flag. Bluetooth remains OFF.", triggerName));
-                wasBluetoothOnBeforeSleep = false;
-                isCurrentlySleeping = false;
-                return;
-            }
-
-            if (wasBluetoothOnBeforeSleep)
+            try
             {
                 if (OptWakeDelayMs > 0)
                 {
                     Log(string.Format("[{0}] Waiting {1} ms before restoring Bluetooth...", triggerName, OptWakeDelayMs));
-                    Thread.Sleep(OptWakeDelayMs);
+                    if (!SleepWithCancellation(OptWakeDelayMs, generation))
+                    {
+                        Log(string.Format("[{0}] Pending wake restoration canceled before execution.", triggerName));
+                        return;
+                    }
                 }
 
-                bool enabled = SetBluetoothState(true, false);
-                if (!enabled)
+                bool enabled = false;
+                lock (radioLock)
                 {
-                    // Bluetooth controller may take a moment to re-enumerate after wake
-                    for (int attempt = 1; attempt <= 3 && !enabled; attempt++)
+                    if (IsWakeCanceled(generation)) return;
+
+                    enabled = EnableRadiosForRestore(targetNames, restoreAll, false);
+                    if (!enabled)
                     {
-                        Thread.Sleep(400);
-                        Log(string.Format("[{0}] Retrying Bluetooth enable ({1}/3)...", triggerName, attempt));
-                        enabled = SetBluetoothState(true, true);
+                        // Bluetooth controller may take a moment to re-enumerate after wake
+                        for (int attempt = 1; attempt <= 3 && !enabled; attempt++)
+                        {
+                            if (!SleepWithCancellation(400, generation))
+                            {
+                                Log(string.Format("[{0}] Pending wake restoration canceled during retry.", triggerName));
+                                return;
+                            }
+                            Log(string.Format("[{0}] Retrying Bluetooth enable ({1}/3)...", triggerName, attempt));
+                            enabled = EnableRadiosForRestore(targetNames, restoreAll, true);
+                        }
                     }
+                }
+
+                lock (stateLock)
+                {
+                    if (generation != wakeGeneration) return;
+                    pendingWakeRestore = false;
+                    isCurrentlySleeping = false;
+                    wasBluetoothOnBeforeSleep = false;
+                    radiosToRestore.Clear();
+                    restoreAllRadiosFallback = false;
                 }
 
                 if (enabled)
@@ -575,16 +1013,59 @@ namespace BlueStandby
                 {
                     Log(string.Format("[{0}] WARNING: Failed to enable Bluetooth after retries!", triggerName));
                 }
-
-                wasBluetoothOnBeforeSleep = false;
             }
-            else
+            catch (Exception ex)
             {
-                Log(string.Format("[{0}] Bluetooth was OFF before sleep; keeping it OFF.", triggerName));
+                Log(string.Format("[{0}] Wake restore exception: {1}", triggerName, GetRootErrorMessage(ex)));
+                lock (stateLock)
+                {
+                    if (generation == wakeGeneration)
+                    {
+                        pendingWakeRestore = false;
+                    }
+                }
+            }
+        }
+
+        private static void HandleWakeTrigger(string triggerName)
+        {
+            List<string> targetNames = null;
+            bool restoreAll = false;
+            int myGen = 0;
+
+            lock (stateLock)
+            {
+                if (!isCurrentlySleeping || pendingWakeRestore) return;
+
+                Log(string.Format("[{0}] Detected. Bluetooth state before sleep: {1}", triggerName, wasBluetoothOnBeforeSleep ? "ON" : "OFF"));
+
+                if (OptNoRestore)
+                {
+                    Log(string.Format("[{0}] Wake restoration disabled by --no-restore flag. Bluetooth remains OFF.", triggerName));
+                    wasBluetoothOnBeforeSleep = false;
+                    isCurrentlySleeping = false;
+                    radiosToRestore.Clear();
+                    restoreAllRadiosFallback = false;
+                    return;
+                }
+
+                if (!wasBluetoothOnBeforeSleep)
+                {
+                    Log(string.Format("[{0}] Bluetooth was OFF before sleep; keeping it OFF.", triggerName));
+                    isCurrentlySleeping = false;
+                    return;
+                }
+
+                pendingWakeRestore = true;
+                myGen = ++wakeGeneration;
+                targetNames = new List<string>(radiosToRestore);
+                restoreAll = restoreAllRadiosFallback || targetNames.Count == 0;
             }
 
-            isCurrentlySleeping = false;
-            TrimWorkingSet();
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                ExecuteWakeRestore(triggerName, myGen, targetNames, restoreAll);
+            });
         }
 
         private static WndProcDelegate staticWndProc;
@@ -594,25 +1075,29 @@ namespace BlueStandby
         {
             try
             {
+                if (msg == WM_DESTROY)
+                {
+                    PostQuitMessage(0);
+                    return IntPtr.Zero;
+                }
+
                 if (msg == WM_POWERBROADCAST)
                 {
                     long wp = wParam.ToInt64();
                     if (wp == PBT_POWERSETTINGCHANGE && lParam != IntPtr.Zero)
                     {
                         POWERBROADCAST_SETTING setting = (POWERBROADCAST_SETTING)Marshal.PtrToStructure(lParam, typeof(POWERBROADCAST_SETTING));
+                        int settingValue = (setting.DataLength >= 4) ? Marshal.ReadInt32(lParam, 20) : setting.Data;
+
                         if (setting.PowerSetting == GUID_LIDSWITCH_STATE_CHANGE)
                         {
-                            byte lidState = setting.Data;
-                            currentLidState = lidState;
+                            currentLidState = settingValue;
 
-                            // Windows sends current state immediately upon registration; record it without triggering actions if open
+                            // Windows sends current state immediately upon registration; record it without triggering actions
                             if (!initialLidNotificationReceived)
                             {
                                 initialLidNotificationReceived = true;
-                                if (lidState == 1)
-                                {
-                                    return DefWindowProc(hWnd, msg, wParam, lParam);
-                                }
+                                return DefWindowProc(hWnd, msg, wParam, lParam);
                             }
 
                             // If user explicitly configured sleep-only mode, ignore lid switch events
@@ -622,20 +1107,46 @@ namespace BlueStandby
                             }
 
                             // 0 = Lid Closed, 1 = Lid Open
-                            if (lidState == 0)
+                            if (settingValue == 0)
                             {
                                 // Clamshell mode check: if external monitor is connected, do not disable Bluetooth
-                                if (OptClamshell && GetSystemMetrics(SM_CMONITORS) > 1)
+                                if (OptClamshell && HasExternalMonitor())
                                 {
-                                    Log("[LID_CLOSED] External monitor detected in clamshell mode. Skipping Bluetooth disable.");
+                                    Log("[LID_CLOSED] External monitor detected in clamshell mode. Skipping lid-close Bluetooth disable (system sleep will still disable it).");
                                     return DefWindowProc(hWnd, msg, wParam, lParam);
                                 }
 
                                 HandleSleepTrigger("LID_CLOSED");
                             }
-                            else if (lidState == 1)
+                            else if (settingValue == 1)
                             {
                                 HandleWakeTrigger("LID_OPENED");
+                            }
+                        }
+                        else if (setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE)
+                        {
+                            currentDisplayState = settingValue;
+
+                            // Record initial state without triggering actions
+                            if (!initialDisplayNotificationReceived)
+                            {
+                                initialDisplayNotificationReceived = true;
+                                return DefWindowProc(hWnd, msg, wParam, lParam);
+                            }
+
+                            // In clamshell S0ix wake, display turns on while lid remains closed; never sleep on display off
+                            if (!OptSleepOnly && OptClamshell && settingValue == 1)
+                            {
+                                bool sleepingNow;
+                                lock (stateLock)
+                                {
+                                    sleepingNow = isCurrentlySleeping && !pendingWakeRestore;
+                                }
+
+                                if (sleepingNow && currentLidState == 0 && HasExternalMonitor())
+                                {
+                                    HandleWakeTrigger("CLAMSHELL_DISPLAY_ON");
+                                }
                             }
                         }
                     }
@@ -643,10 +1154,18 @@ namespace BlueStandby
                     {
                         HandleSleepTrigger("SYSTEM_SUSPEND");
                     }
-                    else if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND)
+                    else if (wp == PBT_APMRESUMEAUTOMATIC)
                     {
-                        // If lid is still closed (e.g., background maintenance wake), keep Bluetooth off until lid is actually opened
-                        if (OptSleepOnly || currentLidState != 0)
+                        // If lid is still closed (e.g., background maintenance wake), keep Bluetooth off unless clamshell display is active
+                        if (OptSleepOnly || currentLidState != 0 || (OptClamshell && currentDisplayState != 0 && HasExternalMonitor()))
+                        {
+                            HandleWakeTrigger("SYSTEM_RESUME");
+                        }
+                    }
+                    else if (wp == PBT_APMRESUMESUSPEND)
+                    {
+                        // User-present resume: also restore in clamshell mode if external monitor is connected
+                        if (OptSleepOnly || currentLidState != 0 || (OptClamshell && HasExternalMonitor()))
                         {
                             HandleWakeTrigger("SYSTEM_RESUME");
                         }
@@ -679,24 +1198,65 @@ namespace BlueStandby
         {
             try
             {
-                if (AttachConsole(ATTACH_PARENT_PROCESS))
+                IntPtr hStdOut = GetStdHandle(STD_OUTPUT_HANDLE);
+                uint outType = IsValidHandle(hStdOut) ? GetFileType(hStdOut) : 0;
+                bool outRedirected = (outType == FILE_TYPE_DISK || outType == FILE_TYPE_PIPE);
+
+                IntPtr hStdErr = GetStdHandle(STD_ERROR_HANDLE);
+                uint errType = IsValidHandle(hStdErr) ? GetFileType(hStdErr) : 0;
+                bool errRedirected = (errType == FILE_TYPE_DISK || errType == FILE_TYPE_PIPE);
+
+                StreamWriter conWriter = null;
+                if ((!outRedirected || !errRedirected) && AttachConsole(ATTACH_PARENT_PROCESS))
                 {
-                    IntPtr hOut = CreateFile("CONOUT$", 0x40000000, 2, IntPtr.Zero, 3, 0, IntPtr.Zero);
-                    if (hOut != IntPtr.Zero && hOut != (IntPtr)(-1))
+                    IntPtr hConOut = CreateFile("CONOUT$", 0x40000000, 2, IntPtr.Zero, 3, 0, IntPtr.Zero);
+                    if (IsValidHandle(hConOut))
                     {
-                        var fs = new FileStream(new Microsoft.Win32.SafeHandles.SafeFileHandle(hOut, true), FileAccess.Write);
-                        var sw = new StreamWriter(fs, System.Text.Encoding.Default) { AutoFlush = true };
-                        Console.SetOut(sw);
-                        Console.SetError(sw);
-                        return;
+                        var fs = new FileStream(new Microsoft.Win32.SafeHandles.SafeFileHandle(hConOut, true), FileAccess.Write);
+                        conWriter = new StreamWriter(fs, System.Text.Encoding.Default) { AutoFlush = true };
                     }
                 }
 
-                Stream outStream = Console.OpenStandardOutput();
-                if (outStream != null && outStream != Stream.Null)
+                if (outRedirected)
                 {
-                    var sw = new StreamWriter(outStream, System.Text.Encoding.Default) { AutoFlush = true };
-                    Console.SetOut(sw);
+                    Stream outStream = Console.OpenStandardOutput();
+                    if (outStream != null && outStream != Stream.Null)
+                    {
+                        Console.SetOut(new StreamWriter(outStream, System.Text.Encoding.Default) { AutoFlush = true });
+                    }
+                }
+                else if (conWriter != null)
+                {
+                    Console.SetOut(conWriter);
+                }
+                else
+                {
+                    Stream outStream = Console.OpenStandardOutput();
+                    if (outStream != null && outStream != Stream.Null)
+                    {
+                        Console.SetOut(new StreamWriter(outStream, System.Text.Encoding.Default) { AutoFlush = true });
+                    }
+                }
+
+                if (errRedirected)
+                {
+                    Stream errStream = Console.OpenStandardError();
+                    if (errStream != null && errStream != Stream.Null)
+                    {
+                        Console.SetError(new StreamWriter(errStream, System.Text.Encoding.Default) { AutoFlush = true });
+                    }
+                }
+                else if (conWriter != null)
+                {
+                    Console.SetError(conWriter);
+                }
+                else
+                {
+                    Stream errStream = Console.OpenStandardError();
+                    if (errStream != null && errStream != Stream.Null)
+                    {
+                        Console.SetError(new StreamWriter(errStream, System.Text.Encoding.Default) { AutoFlush = true });
+                    }
                 }
             }
             catch { }
@@ -704,7 +1264,6 @@ namespace BlueStandby
 
         private static void ShowHelp()
         {
-            InitConsoleOutput();
             Console.WriteLine();
             Console.WriteLine("BlueStandby - Automatically toggle Bluetooth on sleep/wake and lid events");
             Console.WriteLine();
@@ -722,14 +1281,27 @@ namespace BlueStandby
             Console.WriteLine();
         }
 
+        private static void FailInvalidCli(string errorMessage)
+        {
+            InitConsoleOutput();
+            Console.Error.WriteLine("Error: " + errorMessage);
+            ShowHelp();
+            Environment.ExitCode = 1;
+        }
+
         public static void Main(string[] args)
         {
+            const string MutexName = "Local\\BlueStandby_SingleMutex";
+            bool checkStatus = false;
+
             // Parse command line arguments
             for (int i = 0; i < args.Length; i++)
             {
-                string arg = args[i].ToLowerInvariant();
+                string rawArg = args[i];
+                string arg = rawArg.ToLowerInvariant();
                 if (arg == "--help" || arg == "-h" || arg == "/?" || arg == "-?")
                 {
+                    InitConsoleOutput();
                     ShowHelp();
                     return;
                 }
@@ -749,44 +1321,81 @@ namespace BlueStandby
                 {
                     OptNoLog = true;
                 }
-                else if (arg == "--wake-delay" && i + 1 < args.Length)
+                else if (arg == "--wake-delay")
                 {
-                    int delay;
-                    if (int.TryParse(args[++i], out delay) && delay >= 0)
+                    if (i + 1 >= args.Length)
                     {
-                        OptWakeDelayMs = delay;
+                        FailInvalidCli("--wake-delay requires a non-negative integer value in milliseconds.");
+                        return;
                     }
+                    int delay;
+                    string val = args[++i];
+                    if (!int.TryParse(val, out delay) || delay < 0)
+                    {
+                        FailInvalidCli("Invalid --wake-delay value: " + val);
+                        return;
+                    }
+                    OptWakeDelayMs = delay;
                 }
-                else if (arg == "--log-path" && i + 1 < args.Length)
+                else if (arg == "--log-path")
                 {
+                    if (i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]))
+                    {
+                        FailInvalidCli("--log-path requires a non-empty file path.");
+                        return;
+                    }
                     LogPath = args[++i];
                 }
                 else if (arg == "--status")
                 {
-                    InitConsoleOutput();
-                    bool createdNew;
-                    using (new Mutex(true, "Global\\BlueStandby_SingleMutex", out createdNew))
-                    {
-                        if (createdNew)
-                        {
-                            Console.WriteLine("BlueStandby: NOT running.");
-                        }
-                        else
-                        {
-                            Console.WriteLine("BlueStandby: RUNNING.");
-                        }
-                    }
+                    checkStatus = true;
+                }
+                else
+                {
+                    FailInvalidCli("Unknown option: " + rawArg);
                     return;
                 }
+            }
+
+            if (checkStatus)
+            {
+                InitConsoleOutput();
+                bool isRunning = false;
+                try
+                {
+                    Mutex existing;
+                    if (Mutex.TryOpenExisting(MutexName, out existing))
+                    {
+                        isRunning = true;
+                        existing.Close();
+                    }
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    isRunning = true;
+                }
+                catch { }
+
+                if (isRunning)
+                {
+                    Console.WriteLine("BlueStandby: RUNNING.");
+                }
+                else
+                {
+                    Console.WriteLine("BlueStandby: NOT running.");
+                }
+                return;
             }
 
             bool ownsMutex = false;
             IntPtr hWnd = IntPtr.Zero;
             IntPtr hLid = IntPtr.Zero;
+            IntPtr hDisplay = IntPtr.Zero;
+            IntPtr hSuspendResume = IntPtr.Zero;
 
             try
             {
-                appMutex = new Mutex(true, "Global\\BlueStandby_SingleMutex", out ownsMutex);
+                appMutex = new Mutex(true, MutexName, out ownsMutex);
                 if (!ownsMutex)
                 {
                     Log("BlueStandby is already running. Exiting new instance.");
@@ -799,16 +1408,16 @@ namespace BlueStandby
                 }
                 catch { }
 
-                // Pre-warm WinRT metadata & cache Bluetooth Radio handle so sleep transition has zero cold-start delay
+                // Pre-warm WinRT metadata & cache Bluetooth Radio handles so sleep transition has zero cold-start delay
                 lock (radioLock)
                 {
                     try
                     {
-                        GetBluetoothRadio(true);
+                        GetBluetoothRadios(true);
                     }
                     catch (Exception ex)
                     {
-                        Log("Startup WinRT pre-cache notice: " + ex.Message);
+                        Log("Startup WinRT pre-cache notice: " + GetRootErrorMessage(ex));
                     }
                 }
 
@@ -820,16 +1429,47 @@ namespace BlueStandby
                 wc.lpfnWndProc = staticWndProc;
                 wc.hInstance = hInst;
                 wc.lpszClassName = "BlueStandby_Class";
-                RegisterClass(ref wc);
+                if (RegisterClass(ref wc) == 0)
+                {
+                    Log("Fatal: RegisterClass failed with error code: " + Marshal.GetLastWin32Error());
+                    Environment.ExitCode = 1;
+                    return;
+                }
 
                 hWnd = CreateWindowEx(0, "BlueStandby_Class", "BlueStandby_Window", 0, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, hInst, IntPtr.Zero);
-                hLid = RegisterPowerSettingNotification(hWnd, ref GUID_LIDSWITCH_STATE_CHANGE, 0);
+                if (hWnd == IntPtr.Zero)
+                {
+                    Log("Fatal: CreateWindowEx failed with error code: " + Marshal.GetLastWin32Error());
+                    Environment.ExitCode = 1;
+                    return;
+                }
 
-                Log(string.Format("BlueStandby service started. (HWND={0}, LidNotify={1}, Clamshell={2}, SleepOnly={3}, NoRestore={4}, WakeDelay={5}ms)",
-                    hWnd, hLid, OptClamshell, OptSleepOnly, OptNoRestore, OptWakeDelayMs));
+                hLid = RegisterPowerSettingNotification(hWnd, ref GUID_LIDSWITCH_STATE_CHANGE, DEVICE_NOTIFY_WINDOW_HANDLE);
+                if (hLid == IntPtr.Zero)
+                {
+                    Log("Warning: RegisterPowerSettingNotification (lid) failed with error code: " + Marshal.GetLastWin32Error());
+                }
 
-                // Flush startup JIT and reflection pages so idle footprint sits under 1-3 MB
-                TrimWorkingSet();
+                if (OptClamshell)
+                {
+                    hDisplay = RegisterPowerSettingNotification(hWnd, ref GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+                    if (hDisplay == IntPtr.Zero)
+                    {
+                        Log("Warning: RegisterPowerSettingNotification (display) failed with error code: " + Marshal.GetLastWin32Error());
+                    }
+                }
+
+                hSuspendResume = RegisterSuspendResumeNotification(hWnd, DEVICE_NOTIFY_WINDOW_HANDLE);
+                if (hSuspendResume == IntPtr.Zero)
+                {
+                    Log("Warning: RegisterSuspendResumeNotification failed with error code: " + Marshal.GetLastWin32Error());
+                }
+
+                Log(string.Format("BlueStandby service started. (HWND={0}, LidNotify={1}, DisplayNotify={2}, SuspendResumeNotify={3}, Clamshell={4}, SleepOnly={5}, NoRestore={6}, WakeDelay={7}ms)",
+                    hWnd, hLid, hDisplay, hSuspendResume, OptClamshell, OptSleepOnly, OptNoRestore, OptWakeDelayMs));
+
+                // Reclaim temporary startup allocation overhead while keeping WinRT proxies and JITted pages resident
+                GC.Collect();
 
                 MSG msg = new MSG();
                 int ret;
@@ -852,9 +1492,11 @@ namespace BlueStandby
             }
             finally
             {
+                if (hSuspendResume != IntPtr.Zero) UnregisterSuspendResumeNotification(hSuspendResume);
+                if (hDisplay != IntPtr.Zero) UnregisterPowerSettingNotification(hDisplay);
                 if (hLid != IntPtr.Zero) UnregisterPowerSettingNotification(hLid);
                 if (hWnd != IntPtr.Zero) DestroyWindow(hWnd);
-                if (powerRequestHandle != IntPtr.Zero) CloseHandle(powerRequestHandle);
+                if (IsValidHandle(powerRequestHandle)) CloseHandle(powerRequestHandle);
                 if (procHandle.IsAllocated) procHandle.Free();
                 if (appMutex != null)
                 {

@@ -13,13 +13,28 @@ $RunKeyPath   = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $RunValueName = 'BlueStandby'
 
 function Get-LogFilePath {
-    # Check autostart path first
+    # Check autostart path and --log-path argument first
     $runEntry = Get-ItemProperty -Path $RunKeyPath -Name $RunValueName -ErrorAction SilentlyContinue
     if ($runEntry -and $runEntry.$RunValueName) {
-        $cleanCmd = $runEntry.$RunValueName -replace '^"|"[^"]*$', ''
-        $candidateDir = Split-Path -Parent $cleanCmd
-        $candidateLog = Join-Path $candidateDir 'bluestandby.log'
-        if (Test-Path $candidateLog) { return $candidateLog }
+        $cmdLine = $runEntry.$RunValueName.Trim()
+        if ($cmdLine -match '--log-path\s+(?:"([^"]+)"|(\S+))') {
+            $customLog = if ($matches[1]) { $matches[1] } else { $matches[2] }
+            if ($customLog) { return $customLog }
+        }
+
+        $exeFromReg = $null
+        if ($cmdLine -match '^"([^"]+)"') {
+            $exeFromReg = $matches[1]
+        } elseif ($cmdLine -match '^(\S+)') {
+            $exeFromReg = $matches[1]
+        }
+        if ($exeFromReg) {
+            $candidateDir = Split-Path -Parent $exeFromReg
+            if ($candidateDir) {
+                $candidateLog = Join-Path $candidateDir 'bluestandby.log'
+                if (Test-Path $candidateLog) { return $candidateLog }
+            }
+        }
     }
 
     # Check local directory
@@ -34,8 +49,9 @@ function Get-LogFilePath {
 }
 
 function Show-Usage {
+    $scriptPath = if ($PSCommandPath) { $PSCommandPath } else { $MyInvocation.MyCommand.Path }
     Write-Host ''
-    Write-Host "Usage: `"$($MyInvocation.ScriptName)`" [Action]"
+    Write-Host "Usage: `"$scriptPath`" [Action]"
     Write-Host ''
     Write-Host 'Actions:'
     Write-Host ''
@@ -119,6 +135,10 @@ function Stop-WatcherProcess {
 }
 
 function Build-WatcherExe {
+    if (-not (Test-Path $SourcePath)) {
+        throw "Source file not found: $SourcePath. Run Build from the repository folder containing BlueStandby.cs."
+    }
+
     $cscCandidates = @(
         (Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'),
         'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe',
@@ -137,7 +157,7 @@ function Build-WatcherExe {
     Stop-WatcherProcess
 
     Write-Host "Compiling BlueStandby.cs with $csc..."
-    & $csc /nologo /target:winexe /optimize+ /out:$ExePath $SourcePath
+    & $csc /nologo /target:winexe /optimize+ "/out:$ExePath" "$SourcePath"
     if ($LASTEXITCODE -ne 0) {
         throw "Compilation failed with exit code $LASTEXITCODE."
     }
@@ -148,13 +168,24 @@ function Install-Watcher {
     $installerScript = Join-Path $ScriptDir 'install.ps1'
     if (Test-Path $installerScript) {
         & $installerScript
-    } else {
-        Build-WatcherExe
-        Set-ItemProperty -Path $RunKeyPath -Name $RunValueName -Value "`"$ExePath`""
-        Write-Host "Registered startup entry '$RunValueName' in $RunKeyPath."
-        Start-Process -FilePath $ExePath -WorkingDirectory $ScriptDir
-        Write-Host 'Started BlueStandby background process.'
+        return
     }
+
+    if (Test-Path $SourcePath) {
+        Build-WatcherExe
+    } elseif (Test-Path $ExePath) {
+        Stop-WatcherProcess
+    } else {
+        throw "Neither install.ps1, BlueStandby.cs, nor BlueStandby.exe was found in $ScriptDir."
+    }
+
+    if (-not (Test-Path $RunKeyPath)) {
+        New-Item -Path $RunKeyPath -Force | Out-Null
+    }
+    Set-ItemProperty -Path $RunKeyPath -Name $RunValueName -Value "`"$ExePath`""
+    Write-Host "Registered startup entry '$RunValueName' in $RunKeyPath."
+    Start-Process -FilePath $ExePath -WorkingDirectory $ScriptDir
+    Write-Host 'Started BlueStandby background process.'
 }
 
 function Uninstall-Watcher {
@@ -223,6 +254,10 @@ function Invoke-BluetoothSetState {
         [Parameter(Mandatory = $true)] [ValidateSet('On', 'Off')] [string]$State
     )
 
+    if ($PSVersionTable.PSEdition -ne 'Desktop') {
+        throw "The '$State' command relies on built-in WinRT projection and requires Windows PowerShell 5.1 (powershell.exe), not PowerShell $($PSVersionTable.PSVersion)."
+    }
+
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
     [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
     [Windows.Devices.Radios.RadioAccessStatus,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
@@ -241,15 +276,23 @@ function Invoke-BluetoothSetState {
         $netTask.Result
     }
 
-    Await ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null
+    $accessStatus = Await ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus])
+    if ("$accessStatus" -ne 'Allowed') {
+        throw "Bluetooth radio access denied (Status: $accessStatus)."
+    }
 
     $radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
-    $bluetooth = $radios | Where-Object { $_.Kind -eq 'Bluetooth' }
-    if (-not $bluetooth) {
+    $bluetoothRadios = @($radios | Where-Object { $_.Kind -eq 'Bluetooth' })
+    if ($bluetoothRadios.Count -eq 0) {
         throw 'Bluetooth radio not found.'
     }
 
-    Await ($bluetooth.SetStateAsync($State)) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null
+    foreach ($bt in $bluetoothRadios) {
+        $setStatus = Await ($bt.SetStateAsync($State)) ([Windows.Devices.Radios.RadioAccessStatus])
+        if ("$setStatus" -ne 'Allowed') {
+            throw "Failed to set Bluetooth radio '$($bt.Name)' to $State (Status: $setStatus)."
+        }
+    }
 }
 
 function Select-Action {
@@ -257,50 +300,59 @@ function Select-Action {
     $Menu = 'Main'
     $CurrentIndex = 0
 
-    :menu while ($true) {
-        $MenuActions = @($Actions[$Menu])
-        $MenuActions += @{
-            'Type' = 'Exit'
-            'Action' = 'Exit'
-            'Name' = 'Exit'
-            'Description' = 'Exit the menu.'
-        }
-
-        Write-Output "$([char]27)[H$([char]27)[2J"
-        Show-Description
-        Write-Host "  Main Menu"
-        Write-Host ''
-
-        [Console]::CursorVisible = $false
-        Show-Menu -Actions $MenuActions -NavigationBreak $Actions[$Menu].Count -Selected $CurrentIndex
-
-        $Key = $null
-        :selection while ($Key -ne 'Enter') {
-            $Key = [Console]::ReadKey($true).Key
-            switch ($Key) {
-                'UpArrow'   { if ($CurrentIndex -gt 0) { $CurrentIndex-- } }
-                'DownArrow' { if ($CurrentIndex -lt ($MenuActions.Count - 1)) { $CurrentIndex++ } }
-                default     { continue selection }
+    try {
+        :menu while ($true) {
+            $MenuActions = @($Actions[$Menu])
+            $MenuActions += @{
+                'Type' = 'Exit'
+                'Action' = 'Exit'
+                'Name' = 'Exit'
+                'Description' = 'Exit the menu.'
             }
-            Show-Menu -Actions $MenuActions -NavigationBreak $Actions[$Menu].Count -Selected $CurrentIndex -ResetPosition
-        }
 
-        switch ($MenuActions[$CurrentIndex].Type) {
-            'Action' {
-                [Console]::CursorVisible = $true
-                Write-Host ''
-                Handle-Action -Action $MenuActions[$CurrentIndex].Action
-                [Console]::CursorVisible = $false
-                Write-Host ''
-                Write-Host -NoNewline 'Press any key to continue ...'
-                [Console]::ReadKey($true) | Out-Null
+            Clear-Host
+            Show-Description
+            Write-Host "  Main Menu"
+            Write-Host ''
+
+            [Console]::CursorVisible = $false
+            $menuTop = [Console]::CursorTop
+            Show-Menu -Actions $MenuActions -NavigationBreak $Actions[$Menu].Count -Selected $CurrentIndex
+
+            $Key = $null
+            :selection while ($Key -ne 'Enter') {
+                $Key = [Console]::ReadKey($true).Key
+                switch ($Key) {
+                    'UpArrow'   { if ($CurrentIndex -gt 0) { $CurrentIndex-- } }
+                    'DownArrow' { if ($CurrentIndex -lt ($MenuActions.Count - 1)) { $CurrentIndex++ } }
+                    default     { continue selection }
+                }
+                Show-Menu -Actions $MenuActions -NavigationBreak $Actions[$Menu].Count -Selected $CurrentIndex -Top $menuTop
             }
-            'Exit' {
-                [Console]::CursorVisible = $true
-                Write-Host ''
-                break menu
+
+            switch ($MenuActions[$CurrentIndex].Type) {
+                'Action' {
+                    [Console]::CursorVisible = $true
+                    Write-Host ''
+                    try {
+                        Handle-Action -Action $MenuActions[$CurrentIndex].Action
+                    } catch {
+                        Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
+                    }
+                    [Console]::CursorVisible = $false
+                    Write-Host ''
+                    Write-Host -NoNewline 'Press any key to continue ...'
+                    [Console]::ReadKey($true) | Out-Null
+                }
+                'Exit' {
+                    [Console]::CursorVisible = $true
+                    Write-Host ''
+                    break menu
+                }
             }
         }
+    } finally {
+        [Console]::CursorVisible = $true
     }
 }
 
@@ -309,22 +361,27 @@ function Show-Menu {
         [Parameter(Mandatory = $true)] [hashtable[]]$Actions,
         [Parameter(Mandatory = $true)] [int]$NavigationBreak,
         [int]$Selected = 0,
-        [switch]$ResetPosition
+        [int]$Top = -1
     )
 
-    if ($ResetPosition.IsPresent) {
-        [Console]::SetCursorPosition(0, ([Console]::CursorTop - $Actions.Count - 1))
+    if ($Top -ge 0) {
+        try {
+            $safeTop = [Math]::Max(0, [Math]::Min($Top, [Console]::BufferHeight - 1))
+            [Console]::SetCursorPosition(0, $safeTop)
+        } catch { }
     }
 
+    $defaultFg = if ([Enum]::IsDefined([ConsoleColor], [Console]::ForegroundColor)) { [Console]::ForegroundColor } else { [ConsoleColor]::White }
+    $defaultBg = if ([Enum]::IsDefined([ConsoleColor], [Console]::BackgroundColor)) { [Console]::BackgroundColor } else { [ConsoleColor]::Black }
     $MaxLength = (($Actions | ForEach-Object { $_.Name.Length }) | Measure-Object -Maximum).Maximum
 
     for ($i = 0; $i -lt $Actions.Count; $i++) {
         if ($i -eq $Selected) {
-            $fgColor = [Console]::BackgroundColor
-            $bgColor = [Console]::ForegroundColor
+            $fgColor = $defaultBg
+            $bgColor = $defaultFg
         } else {
-            $fgColor = [Console]::ForegroundColor
-            $bgColor = [Console]::BackgroundColor
+            $fgColor = $defaultFg
+            $bgColor = $defaultBg
         }
 
         if ($i -eq $NavigationBreak) {
