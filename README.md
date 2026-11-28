@@ -9,82 +9,97 @@ A lightweight, zero-dependency native Windows background daemon that automatical
 
 ---
 
-## The Problem
+> [!WARNING]
+> ### ⚠️ AI-Coded & Personal Project Disclaimer
+> This project was **AI-coded** (developed with an AI coding assistant) tailored specifically to solve my own personal needs and hardware quirks on Windows. 
+> 
+> While it is thoroughly tested and running daily on my own machine, it is provided **"as-is"**, without warranty or guarantee of any kind. Different laptop manufacturers, BIOS implementations, and Bluetooth chipsets may handle Modern Standby differently. **Please review the source code ([`BlueStandby.cs`](BlueStandby.cs)) before running it on your system.** You are welcome to use, fork, or adapt it to your own setup!
 
-On Windows laptops (especially with **Modern Standby / Connected Standby / S0ix**):
-1. **Rogue Peripheral Connections**: When you close your laptop lid and put it in a backpack, Bluetooth headphones, earbuds, and keyboards frequently stay connected or spontaneously reconnect from across the room.
-2. **Battery Drain**: Sleep transitions often leave Bluetooth radios actively polling, contributing to unexpected battery drain during sleep.
-3. **Why Task Scheduler Fails**: Conventional Task Scheduler scripts spawn `powershell.exe` upon sleep events. Windows Modern Standby freezes user-mode processes in mere milliseconds, causing PowerShell scripts to lose the race and get suspended mid-execution before the radio turns off.
+---
+
+## My Personal Use Case & Why I Built This
+
+If you own a modern Windows laptop (featuring **Modern Standby / Connected Standby / S0ix**), you've likely experienced this infuriating scenario:
+
+1. **The "Backpack Reconnect" Nightmare**: You close your laptop lid, put it into your backpack, and walk away. A few minutes later, your phone or ears disconnect because your Bluetooth earbuds or headphones spontaneously reconnected to your *sleeping* laptop in your bag.
+2. **Mysterious Battery Drain**: You pull your laptop out of your bag hours later, only to find it warm and down 20–30% battery because Bluetooth accessories kept polling or waking the radio during standby.
+3. **Why Task Scheduler Workarounds Failed**: 
+   I initially tried what everyone suggests online: creating a Windows Task Scheduler task that triggers a PowerShell script on sleep events (e.g., Kernel-Power event 506 / 42). **It almost never worked reliably.** Windows Modern Standby suspends user-mode threads within milliseconds. The spawned `powershell.exe` cold-starts too slowly and gets frozen mid-execution before the WinRT radio call can finish.
+4. **Desktop Docking / Clamshell Friction**: 
+   When working at my desk with an external monitor, I keep the laptop lid closed while using a Bluetooth mouse, keyboard, and headset. Naive scripts that trigger blindly on lid switch would kill my peripherals while I was working.
+
+I wanted a single, set-it-and-forget-it background utility that:
+* **Never loses the sleep race**: Holds a native Win32 power execution request so Windows cannot freeze the process before the radio powers down.
+* **Has zero cold-start delay**: Keeps the WinRT radio handle pre-warmed in memory.
+* **Is respectful of system resources**: No bloated Electron apps, no extra runtimes—just a tiny native process consuming **< 1–3 MB of RAM**.
+* **Remembers state**: If I intentionally turned Bluetooth OFF before sleep, do *not* turn it on when waking.
+* **Understands Clamshell mode**: Don't kill Bluetooth on lid-close if external displays are connected.
 
 ---
 
 ## How It Works
 
-* **Instant Event Detection**: Creates a hidden Win32 top-level window and listens directly to `WM_POWERBROADCAST` notifications (`GUID_LIDSWITCH_STATE_CHANGE`, `GUID_CONSOLE_DISPLAY_STATE`, `PBT_APMSUSPEND`, `PBT_APMRESUMEAUTOMATIC`, `PBT_APMRESUMESUSPEND`).
-* **Power Execution Lock**: Uses the native Windows Power Request API (`PowerCreateRequest` / `PowerSetRequest` with `PowerRequestExecutionRequired`) during the sleep transition so Windows will not suspend user-mode threads until the Bluetooth radio is fully powered off.
-* **Zero Cold-Start Penalty**: Pre-caches the WinRT `Windows.Devices.Radios.Radio` instance and reflection metadata in memory at startup. When the lid closes, the radio is turned off in milliseconds.
-* **Smart State Preservation**: Remembers whether Bluetooth was **ON** before sleeping. If Bluetooth was already off, it stays off when you wake the laptop.
-* **Clamshell Mode Aware**: Optional detection so closing your laptop lid while docked to an external monitor won't disconnect your Bluetooth mouse, keyboard, or headset.
+* **Instant Win32 Event Trapping**: Creates a hidden window and listens directly to `WM_POWERBROADCAST` messages (`GUID_LIDSWITCH_STATE_CHANGE`, `PBT_APMSUSPEND`, `PBT_APMRESUMEAUTOMATIC`, `PBT_APMRESUMESUSPEND`).
+* **Power Execution Lock**: Calls `PowerCreateRequest` / `PowerSetRequest` (`PowerRequestExecutionRequired`) during sleep transitions, forcing Windows to finish powering off the Bluetooth radio before suspending threads.
+* **Pre-Warmed WinRT Radio**: Pre-caches `Windows.Devices.Radios.Radio` via reflection at startup, eliminating JIT delays during lid close.
+* **Smart State Preservation**: Only restores Bluetooth on wake if it was **ON** prior to sleeping.
+* **Clamshell Mode Aware**: Optional detection (`--clamshell`) checks for active external displays so closing the lid while docked won't disconnect your mouse or keyboard.
 * **Display-Timeout Safe**: Turning off your laptop screen due to inactivity while the lid is open will **not** trigger sleep or disconnect your accessories.
-* **Zero Dependencies & Low Footprint**: Compiles directly with the built-in Windows C# compiler (`csc.exe`). Consumes **< 1–3 MB of RAM** while idling in the background.
-* **Bounded Logging**: Keeps `bluestandby.log` under 100 KB by automatically trimming older entries in place without disk clutter.
+* **Aggressive Memory Trimming**: Calls native working set trimming after initialization and wake cycles, keeping idle memory footprint under **1–3 MB**.
+* **Bounded Logging**: Self-trims `bluestandby.log` in place to stay under 100 KB without creating rotation file clutter.
 
 ---
 
 ## Quick Start
 
 ### 1-Click Install
-1. [Download the latest release](https://github.com/selimsum/BlueStandby/releases) or clone this repository.
+1. Clone or [download](https://github.com/selimsum/BlueStandby) this repository.
 2. Double-click **`install.cmd`** (or run `powershell -ExecutionPolicy Bypass -File .\install.ps1`).
 
-That's it! BlueStandby is compiled, installed to `%LOCALAPPDATA%\BlueStandby`, registered in your user startup (`HKCU\...\Run`), and started in the background. No Administrator / UAC prompt required.
+BlueStandby will be compiled in place, copied to `%LOCALAPPDATA%\BlueStandby`, registered in user startup (`HKCU\...\Run`), and started in the background. **No Administrator / UAC prompt required.**
 
 ---
 
 ## Installation Options
 
-You can customize the daemon during installation using PowerShell:
+You can pass configuration flags during installation using PowerShell:
 
 ```powershell
 # Default installation
 .\install.ps1
 
-# Clamshell mode: ignore lid close if external monitor is connected
+# Clamshell mode: ignore lid-close if external display is connected
 .\install.ps1 -Clamshell
 
-# Sleep-only mode: only toggle on true sleep/suspend (ignore lid close/open)
+# Sleep-only mode: only toggle on true sleep/suspend (ignore lid open/close)
 .\install.ps1 -SleepOnly
 
-# Battery saver: turn off on sleep, do NOT restore on wake
+# Battery saver: turn off on sleep, do NOT re-enable on wake
 .\install.ps1 -NoRestore
 
-# Add a 1-second delay before turning Bluetooth back on after wake
+# Wait 1000ms after wake before turning Bluetooth back on (for finicky adapters)
 .\install.ps1 -WakeDelay 1000
 
-# Custom installation directory
+# Custom installation directory or log path
 .\install.ps1 -InstallDir "C:\Tools\BlueStandby"
-
-# Custom log file path, disable logging, or install without starting immediately
-.\install.ps1 -LogPath "C:\Logs\bluestandby.log"
 .\install.ps1 -NoLog
-.\install.ps1 -NoStart
 ```
 
 ### Uninstallation
 
-To completely remove BlueStandby from your system:
+To completely remove BlueStandby:
 * Double-click **`uninstall.cmd`**
 * Or run:
   ```powershell
   .\uninstall.ps1
   ```
-This stops the background daemon, removes the autostart entry from your Windows Registry, and deletes the installed files.
+This terminates the background daemon, deletes the autostart registry entry, and removes installed files.
 
 ---
 
 ## Management CLI (`BlueStandby.ps1`)
 
-An interactive management script is included for everyday control (note: the `On` and `Off` commands require Windows PowerShell 5.1 / `powershell.exe`):
+An interactive management script is included:
 
 ```powershell
 # Open interactive menu
@@ -102,11 +117,11 @@ An interactive management script is included for everyday control (note: the `On
 
 ## Command-Line Arguments (`BlueStandby.exe`)
 
-`BlueStandby.exe` can also be run directly with custom parameters:
+You can also run `BlueStandby.exe` directly with custom switches:
 
 | Flag | Description |
 | :--- | :--- |
-| `--clamshell` | Do not turn off Bluetooth on lid close if active external monitors are detected (`QueryDisplayConfig`). |
+| `--clamshell` | Do not turn off Bluetooth on lid close if external monitors are connected (`SM_CMONITORS > 1`). |
 | `--sleep-only` | Only trigger on system sleep/suspend events; ignore lid switch events completely. |
 | `--no-restore` | Turn Bluetooth off on sleep, but do not restore it on wake. |
 | `--wake-delay <ms>` | Wait specified milliseconds after wake before turning Bluetooth back on (default: `0`). |
