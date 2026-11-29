@@ -50,7 +50,7 @@ jobs:
             throw "Smoke test --status failed (exit=$LASTEXITCODE): $statusOut"
         }
 
-        $null = (& .\BlueStandby.exe --invalid-flag 2>&1 | Out-String)
+        cmd.exe /c "BlueStandby.exe --invalid-flag >nul 2>&1"
         if ($LASTEXITCODE -eq 0) {
             throw "Expected non-zero exit code for invalid CLI flag"
         }
